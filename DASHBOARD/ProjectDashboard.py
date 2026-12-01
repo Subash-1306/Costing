@@ -33,7 +33,7 @@ from datetime import datetime, timedelta
 
 import openpyxl
 
-from flask import Flask, render_template, jsonify, request, send_file, Response, session, redirect
+from flask import Flask, render_template, jsonify, request, send_file, Response, session, redirect, g
 from werkzeug.security import check_password_hash
 
 app = Flask(__name__)
@@ -80,6 +80,19 @@ app.permanent_session_lifetime = timedelta(days=30)
 # the dashboard opens only on the PC it runs on. ----
 LOCAL_ADDRESSES = {"127.0.0.1", "::1"}
 OPEN_PATHS = ("/login", "/health", "/static/", "/favicon.ico")
+
+
+@app.before_request
+def start_timer():
+    g.started = time.time()
+
+
+@app.after_request
+def log_slow_requests(response):
+    took = time.time() - g.get("started", time.time())
+    if took > 2 and not request.path.startswith("/stream/"):
+        print(f"[slow] {request.method} {request.full_path.rstrip('?')} took {took:.1f} s", flush=True)
+    return response
 
 
 @app.before_request
@@ -423,6 +436,29 @@ def get_last_runs():
     return result
 
 
+# Scripts whose data feeds the cached FG / part costs. The others (Sales, GRN,
+# Issuance, Transfer, Return, stock, vendor prices) don't change any cost, so
+# their runs every 15 minutes / hour no longer throw the cached costs away.
+SCRIPTS_THAT_CHANGE_COSTS = {"production_entry", "repair_outputs", "weighted_price_master", "item_master",
+                             "process_master", "bom_register"}
+
+
+def db_fingerprint(db_name):
+    """Size + modified time of a database and its WAL file: changes only if
+    the script really wrote something."""
+    if not db_name:
+        return None
+    path = os.path.join(DATABASE_DIR, db_name)
+    parts = []
+    for f in (path, path + "-wal"):
+        try:
+            st = os.stat(f)
+            parts.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
 def run_script_in_background(job_id, script_path, args, extra_env=None):
     """Runs the script as a subprocess. Every output line is stored in the
     job's permanent history AND pushed to every currently-listening browser
@@ -430,6 +466,8 @@ def run_script_in_background(job_id, script_path, args, extra_env=None):
     back) can catch up on everything it missed."""
     job = JOBS[job_id]
     run_id = record_run_start(job["script_key"], args, job.get("trigger", "manual"))
+    db_name = SCRIPTS.get(job["script_key"], {}).get("db")
+    db_before = db_fingerprint(db_name)
 
     def emit(line):
         with job["lock"]:
@@ -441,7 +479,9 @@ def run_script_in_background(job_id, script_path, args, extra_env=None):
         with job["lock"]:
             job["returncode"] = returncode
             job["finished"] = True
-            invalidate_cost_cache()   # any script could have changed a part's cost
+            # only when this script feeds the costs AND actually wrote something
+            if job["script_key"] in SCRIPTS_THAT_CHANGE_COSTS and db_fingerprint(db_name) != db_before:
+                invalidate_cost_cache()
             for listener_q in job["listeners"]:
                 listener_q.put("__DONE__")
         record_run_end(run_id, returncode, job["log_lines"])
@@ -681,9 +721,9 @@ def schedule_cache_warmup():
 
 
 def warm_cost_caches():
-    if any(not job.get("finished", True) for job in list(JOBS.values())):
-        schedule_cache_warmup()          # a script is still running - try again a minute later
-        return
+    # Runs a minute after the last change, even while another (unrelated or
+    # hours-long) script is still going; if a change lands while it works,
+    # its result isn't kept and another warm-up follows.
     try:
         months = sorted(get_all_relevant_months(), reverse=True)[:2]
         started = time.time()
