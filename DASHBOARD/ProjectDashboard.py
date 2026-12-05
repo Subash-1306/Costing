@@ -1332,7 +1332,11 @@ def overview():
 
 
 _part_cost_lookup_cache = {}   # {month: (computed_dict, cached_at_timestamp)}
-_PART_COST_CACHE_TTL_SECONDS = 6 * 3600   # safety net only: data changes clear the caches straight away
+# No time limit: the cached costs stay until data actually changes (a sync
+# that writes cost data, a cost edit, an upload) or the dashboard restarts.
+# A 6-hour limit made the first visit of the morning recompute everything
+# (about 2 minutes on the server).
+_PART_COST_CACHE_TTL_SECONDS = float("inf")
 _fg_total_cost_cache = {}      # {month: (get_all_fg_total_costs result, cached_at_timestamp)}
 _cost_index = {}               # {id(costs dict): (costs dict, {item_code: [keys in dict order]})}
 _cache_generation = 0          # goes up on every invalidation; a result computed across one is not stored
